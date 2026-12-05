@@ -21,6 +21,17 @@ MAX_SUPPRESSIONS = 2
 MAX_TEXT = 512
 MAX_URI = 256
 MAX_LINE = 10**7
+MIN_FINGERPRINT = 32
+HEX = "0123456789abcdef"
+
+
+class StageRejected(ValueError):
+    """Validation failure that stops the pipeline at a named stage."""
+
+    def __init__(self, stage, reason=ERROR):
+        super().__init__(reason)
+        self.stage = stage
+        self.reason = reason
 
 
 def _text(value, limit):
@@ -48,12 +59,18 @@ def _ident(value):
 
 def _uri(value):
     text = _text(value, MAX_URI)
+    if text.startswith("/") or "\\" in text:
+        raise ValueError(ERROR)
+    if any(segment == ".." for segment in text.split("/")):
+        raise ValueError(ERROR)
     return text
 
 
 def canonical_sarif(document):
-    """Serialize a SARIF log into the bytes a baseline compares."""
-    return json.dumps(document, ensure_ascii=True).encode("ascii")
+    """Serialize a SARIF log into the canonical bytes a baseline compares."""
+    return json.dumps(
+        document, sort_keys=True, separators=(",", ":"), ensure_ascii=True
+    ).encode("ascii")
 
 
 def digest_of(document):
@@ -83,6 +100,9 @@ def parse_document(document):
         raise ValueError(ERROR)
     if set(document) != {"version", "runs"}:
         raise ValueError(ERROR)
+    version = document["version"]
+    if not isinstance(version, str) or version != VERSION:
+        raise ValueError(ERROR)
     runs = document["runs"]
     if not isinstance(runs, list) or not 1 <= len(runs) <= MAX_RUNS:
         raise ValueError(ERROR)
@@ -107,29 +127,39 @@ def check_runs(state):
     drivers = []
     for run in state["source"]["runs"]:
         if not isinstance(run, dict) or set(run) != {"tool", "results"}:
-            raise ValueError(ERROR)
+            raise StageRejected("runs")
         tool = run["tool"]
         if not isinstance(tool, dict) or set(tool) != {"driver"}:
-            raise ValueError(ERROR)
+            raise StageRejected("runs")
         driver = tool["driver"]
         if not isinstance(driver, dict) or set(driver) != {"name", "version", "rules"}:
-            raise ValueError(ERROR)
-        name = _text(driver["name"], 64)
-        version = _text(driver["version"], 32)
+            raise StageRejected("runs")
+        try:
+            name = _text(driver["name"], 64)
+            version = _text(driver["version"], 32)
+        except ValueError:
+            raise StageRejected("runs")
         raw_rules = driver["rules"]
         if not isinstance(raw_rules, list) or len(raw_rules) > MAX_RULES:
-            raise ValueError(ERROR)
+            raise StageRejected("rules")
         rules = []
-        seen = []
+        seen = set()
         for entry in raw_rules:
             if not isinstance(entry, dict) or set(entry) != {"id", "defaultConfiguration"}:
-                raise ValueError(ERROR)
-            ident = _ident(entry["id"])
-            seen.append(ident)
+                raise StageRejected("rules")
+            try:
+                ident = _ident(entry["id"])
+            except ValueError:
+                raise StageRejected("rules")
+            if ident in seen:
+                raise StageRejected("rules")
+            seen.add(ident)
             configuration = entry["defaultConfiguration"]
             if not isinstance(configuration, dict) or set(configuration) != {"level"}:
-                raise ValueError(ERROR)
+                raise StageRejected("rules")
             level = _text(configuration["level"], 8)
+            if level not in LEVELS:
+                raise StageRejected("rules")
             rules.append({"id": ident, "level": level})
         drivers.append(
             {
@@ -153,81 +183,119 @@ def check_results(state):
     """Check results, their rule references, locations and suppressions."""
     if state.get("state") != "runs":
         return state
-    known = set(state["rules"])
+    drivers = state.get("drivers", [])
     entries = []
-    fingerprints = []
-    for run in state["source"]["runs"]:
+    seen_fingerprints = set()
+    for run_index, run in enumerate(state["source"]["runs"]):
         raw = run["results"]
         if not isinstance(raw, list) or len(raw) > MAX_RESULTS:
-            raise ValueError(ERROR)
+            raise StageRejected("results")
+        if run_index < len(drivers):
+            run_rules = {rule["id"] for rule in drivers[run_index]["rules"]}
+        else:
+            run_rules = set(state["rules"])
         for entry in raw:
             if not isinstance(entry, dict):
-                raise ValueError(ERROR)
+                raise StageRejected("results")
             allowed = {"ruleId", "level", "message", "locations"}
             if not allowed <= set(entry):
-                raise ValueError(ERROR)
+                raise StageRejected("results")
             if not set(entry) <= allowed | {"suppressions", "partialFingerprints"}:
-                raise ValueError(ERROR)
-            rule = _ident(entry["ruleId"])
+                raise StageRejected("results")
+            try:
+                rule = _ident(entry["ruleId"])
+            except ValueError:
+                raise StageRejected("results")
+            if rule not in run_rules:
+                raise StageRejected("results")
             level = _text(entry["level"], 8)
             if level not in LEVELS:
-                raise ValueError(ERROR)
+                raise StageRejected("results")
             message = entry["message"]
             if not isinstance(message, dict) or set(message) != {"text"}:
-                raise ValueError(ERROR)
+                raise StageRejected("results")
             text = _text(message["text"], MAX_TEXT)
             raw_locations = entry["locations"]
             if not isinstance(raw_locations, list) or not 1 <= len(raw_locations) <= MAX_LOCATIONS:
-                raise ValueError(ERROR)
+                raise StageRejected("results")
             locations = []
             for item in raw_locations:
                 if not isinstance(item, dict) or set(item) != {"physicalLocation"}:
-                    raise ValueError(ERROR)
+                    raise StageRejected("results")
                 physical = item["physicalLocation"]
                 if not isinstance(physical, dict) or set(physical) != {"artifactLocation", "region"}:
-                    raise ValueError(ERROR)
+                    raise StageRejected("results")
                 artifact = physical["artifactLocation"]
                 if not isinstance(artifact, dict) or set(artifact) != {"uri"}:
-                    raise ValueError(ERROR)
+                    raise StageRejected("results")
                 region = physical["region"]
                 if not isinstance(region, dict) or set(region) != {"startLine", "endLine"}:
-                    raise ValueError(ERROR)
-                start = _count(region["startLine"], 1, MAX_LINE)
-                end = _count(region["endLine"], 1, MAX_LINE)
+                    raise StageRejected("results")
+                try:
+                    start = _count(region["startLine"], 1, MAX_LINE)
+                    end = _count(region["endLine"], 1, MAX_LINE)
+                    uri = _uri(artifact["uri"])
+                except ValueError:
+                    raise StageRejected("results")
+                if end < start:
+                    raise StageRejected("results")
                 locations.append(
-                    {"uri": _uri(artifact["uri"]), "startLine": start, "endLine": end}
+                    {"uri": uri, "startLine": start, "endLine": end}
                 )
             suppressions = entry.get("suppressions", [])
             if not isinstance(suppressions, list) or len(suppressions) > MAX_SUPPRESSIONS:
-                raise ValueError(ERROR)
+                raise StageRejected("results")
             clean_suppressions = []
             for item in suppressions:
                 if not isinstance(item, dict) or set(item) != {"kind"}:
-                    raise ValueError(ERROR)
+                    raise StageRejected("results")
                 kind = _text(item["kind"], 16)
                 if kind not in KINDS:
-                    raise ValueError(ERROR)
+                    raise StageRejected("results")
                 clean_suppressions.append({"kind": kind})
             fingerprint = ""
             if "partialFingerprints" in entry:
                 prints = entry["partialFingerprints"]
                 if not isinstance(prints, dict) or set(prints) != {"primary"}:
-                    raise ValueError(ERROR)
-                fingerprint = _text(prints["primary"], 128)
-                if any(char not in "0123456789abcdef" for char in fingerprint):
-                    raise ValueError(ERROR)
-                fingerprints.append(fingerprint)
+                    raise StageRejected("results")
+                try:
+                    fingerprint = _text(prints["primary"], 128)
+                except ValueError:
+                    raise StageRejected("results")
+                if len(fingerprint) < MIN_FINGERPRINT or any(
+                    char not in HEX for char in fingerprint
+                ):
+                    raise StageRejected("results")
+                if fingerprint in seen_fingerprints:
+                    raise StageRejected("results")
+                seen_fingerprints.add(fingerprint)
+            locations.sort(
+                key=lambda item: (item["uri"], item["startLine"], item["endLine"])
+            )
             entries.append(
                 {
                     "rule": rule,
                     "level": level,
                     "text": text,
-                    "locations": sorted(locations, key=lambda item: (item["uri"], item["startLine"])),
+                    "locations": locations,
                     "suppressions": clean_suppressions,
                     "fingerprint": fingerprint,
                 }
             )
-    entries.sort(key=lambda item: (item["rule"], item["locations"][0]["uri"], item["level"]))
+    entries.sort(
+        key=lambda item: (
+            item["rule"],
+            item["locations"][0]["uri"],
+            item["locations"][0]["startLine"],
+            RANK[item["level"]],
+            item["text"],
+            item["fingerprint"],
+            tuple(
+                (location["uri"], location["startLine"], location["endLine"])
+                for location in item["locations"]
+            ),
+        )
+    )
     out = dict(state)
     out["results"] = entries
     counts = {level: 0 for level in LEVELS}
@@ -248,17 +316,19 @@ def judge_policy(state, policy=DEFAULT_POLICY, gate="warning", baseline=()):
         raise ValueError(ERROR)
     if state.get("state") != "results":
         return state
-    if not isinstance(baseline, (tuple, list, set)):
+    try:
+        known = set(baseline)
+    except TypeError:
         raise ValueError(ERROR)
-    known = set(baseline)
     limit = RANK[gate]
     offenders = []
     for item in state["results"]:
         if item["suppressions"]:
             continue
-        if policy == "strict" and item["fingerprint"] and item["fingerprint"] in known:
+        fingerprint = item.get("fingerprint", "")
+        if policy == "relaxed" and fingerprint and fingerprint in known:
             continue
-        if RANK.get(item["level"], 0) >= limit:
+        if RANK[item["level"]] > limit:
             offenders.append(
                 {
                     "rule": item["rule"],
@@ -300,14 +370,20 @@ def run_import(document, policy=DEFAULT_POLICY, gate="warning", baseline=()):
         raise ValueError(ERROR)
     try:
         parsed = parse_document(document)
+    except StageRejected as exc:
+        return _reject(exc.stage, "malformed_document")
     except ValueError:
         return _reject("document", "malformed_document")
     try:
         runs = check_runs(parsed)
+    except StageRejected as exc:
+        return _reject(exc.stage, "malformed_run")
     except ValueError:
         return _reject("rules", "malformed_run")
     try:
         results = check_results(runs)
+    except StageRejected as exc:
+        return _reject(exc.stage, "malformed_result")
     except ValueError:
         return _reject("results", "malformed_result")
     try:
